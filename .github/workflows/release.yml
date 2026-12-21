@@ -1,0 +1,100 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build app (static)
+        run: |
+          cmake -S . -B build-static -A x64 -DDESKLOUPE_SHARED=OFF
+          cmake --build build-static --config Release
+      - name: Build SDK (shared)
+        run: |
+          cmake -S . -B build-shared -A x64 -DDESKLOUPE_SHARED=ON -DDESKLOUPE_BUILD_APP=OFF
+          cmake --build build-shared --config Release
+
+      - name: Check for signing secrets
+        id: signcheck
+        shell: bash
+        env:
+          PFX: ${{ secrets.SIGNING_PFX_BASE64 }}
+          PFX_PW: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          if [ -n "$PFX" ] && [ -n "$PFX_PW" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Signing secrets not set; release binaries will be unsigned."
+          fi
+
+      - name: Sign binaries
+        if: steps.signcheck.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          PFX_PW: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          foreach ($f in 'build-static\Release\DeskLoupe.exe', 'build-shared\Release\deskloupe.dll') {
+            & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:PFX_PW $f
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on $f" }
+          }
+          Remove-Item $pfx -Force
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force dist, stage\app, stage\sdk | Out-Null
+
+          Copy-Item build-static\Release\DeskLoupe.exe, LICENSE, README.md stage\app\
+          Compress-Archive -Path stage\app\* -DestinationPath "dist\DeskLoupe-$ver-x64.zip"
+
+          Copy-Item -Recurse include stage\sdk\include
+          New-Item -ItemType Directory -Force stage\sdk\lib\static, stage\sdk\lib\shared, stage\sdk\bin | Out-Null
+          Copy-Item build-static\Release\deskloupe.lib stage\sdk\lib\static\
+          Copy-Item build-shared\Release\deskloupe.lib stage\sdk\lib\shared\
+          Copy-Item build-shared\Release\deskloupe.dll stage\sdk\bin\
+          Copy-Item -Recurse bindings stage\sdk\bindings
+          Copy-Item LICENSE stage\sdk\
+          Compress-Archive -Path stage\sdk\* -DestinationPath "dist\deskloupe-sdk-$ver-x64.zip"
+
+          $sums = Get-ChildItem dist\*.zip | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          $sums | Set-Content dist\SHA256SUMS.txt -Encoding ascii
+          $sums
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt \
+              --title "DeskLoupe ${TAG#v}" --generate-notes
+          fi
+          # append the checksums to the release notes (idempotent: replace a previous block)
+          body="$(gh release view "$TAG" --json body --jq .body | sed '/^### SHA256$/,$d')"
+          {
+            printf '%s\n\n### SHA256\n\n```\n' "$body"
+            cat dist/SHA256SUMS.txt
+            printf '```\n'
+          } > dist/notes.md
+          gh release edit "$TAG" --notes-file dist/notes.md
