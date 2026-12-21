@@ -37,8 +37,9 @@ if(DESKLOUPE_SHARED)
 endif()
 
 if(DESKLOUPE_BUILD_APP)
-  add_executable(DeskLoupe WIN32 app/main.cpp app/deskloupe.rc)
-  target_link_libraries(DeskLoupe PRIVATE deskloupe shell32 user32)
+  add_executable(deskloupe_app WIN32 app/main.cpp app/deskloupe.rc)
+  set_target_properties(deskloupe_app PROPERTIES OUTPUT_NAME DeskLoupe)
+  target_link_libraries(deskloupe_app PRIVATE deskloupe shell32 user32)
 endif()
 
 if(DESKLOUPE_BUILD_TESTS)
@@ -59,5 +60,5 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/deskloupeConfig.cmake
   "include(\${CMAKE_CURRENT_LIST_DIR}/deskloupeTargets.cmake)\n")
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/deskloupeConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/deskloupe)
 if(DESKLOUPE_BUILD_APP)
-  install(TARGETS DeskLoupe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(TARGETS deskloupe_app RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
