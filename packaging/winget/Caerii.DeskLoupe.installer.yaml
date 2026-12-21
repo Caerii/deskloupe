@@ -9,7 +9,6 @@ NestedInstallerFiles:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Caerii/deskloupe/releases/download/v0.2.0/DeskLoupe-0.2.0-x64.zip
-    # Placeholder: filled at release time from SHA256SUMS.txt (see README.md).
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: DE3245D16CABC82AA4987EB17895FD9E701233B31677C9B8A740858E1744F1A0
 ManifestType: installer
 ManifestVersion: 1.6.0
