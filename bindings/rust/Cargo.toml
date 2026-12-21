@@ -1,0 +1,17 @@
+[package]
+name = "deskloupe"
+version = "0.2.0"
+edition = "2021"
+description = "Rust bindings for DeskLoupe, smooth per-monitor GPU screen zoom for Windows"
+license = "MIT"
+repository = "https://github.com/Caerii/deskloupe"
+build = "build.rs"
+
+[dependencies]
+
+[features]
+# The smoke example also calls dl_get_stats (needs a DLL that exports it).
+stats = []
+
+[[example]]
+name = "smoke"

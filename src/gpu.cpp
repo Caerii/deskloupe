@@ -1,5 +1,6 @@
 #include "gpu.hpp"
 
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <chrono>
 #include <cstdarg>
@@ -53,8 +54,15 @@ double Now()
 // ---------------------------------------------------------------- shaders
 
 static const char* kShader = R"(
-cbuffer C : register(b0) { float2 origin; float invZ; float rot; float2 desk; float2 texSize; };
-cbuffer Q : register(b1) { float4 rect; float2 vp; float2 qpad; };
+cbuffer C : register(b0)
+{
+    float2 origin; float invZ; float rot;
+    float2 desk; float2 texSize;
+    float2 fitOff; float fitScale; float a;
+    float pixels; float encodeOut; float color; float hdr;
+    float white; float srcScale; float2 cpad;
+};
+cbuffer Q : register(b1) { float4 rect; float2 vp; float qhdr; float qwhite; };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
 
@@ -64,8 +72,8 @@ float4 VS(uint id : SV_VertexID) : SV_Position
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
-// Monitor-local desktop coords -> duplicated texture coords. The duplication
-// surface is in the panel's native (unrotated) orientation.
+// Monitor-local desktop coords -> texture coords (the duplication surface is
+// in the panel's native, unrotated orientation).
 float2 ToTex(float2 d)
 {
     if (rot < 0.5) return d;
@@ -74,29 +82,63 @@ float2 ToTex(float2 d)
     return float2(desk.y - d.y, d.x);
 }
 
-float3 Tap(float2 p) { return tex.SampleLevel(smp, p / texSize, 0).rgb; }
-
-// Catmull-Rom from 9 bilinear taps: crisp when magnified, exact at 1x.
-float4 PS(float4 pos : SV_Position) : SV_Target
+float3 SrgbToLinear(float3 c)
 {
-    float2 sp = ToTex(origin + pos.xy * invZ);
-    float2 t1 = floor(sp - 0.5) + 0.5;
-    float2 f = sp - t1;
-    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    float2 w3 = f * f * (-0.5 + 0.5 * f);
-    float2 w12 = w1 + w2;
-    float2 t12 = t1 + w2 / w12;
-    float2 ta = t1 - 1, tb = t1 + 2;
-    float3 c =
-        Tap(float2(ta.x,  ta.y))  * w0.x  * w0.y  + Tap(float2(t12.x, ta.y))  * w12.x * w0.y  + Tap(float2(tb.x, ta.y))  * w3.x * w0.y +
-        Tap(float2(ta.x,  t12.y)) * w0.x  * w12.y + Tap(float2(t12.x, t12.y)) * w12.x * w12.y + Tap(float2(tb.x, t12.y)) * w3.x * w12.y +
-        Tap(float2(ta.x,  tb.y))  * w0.x  * w3.y  + Tap(float2(t12.x, tb.y))  * w12.x * w3.y  + Tap(float2(tb.x, tb.y))  * w3.x * w3.y;
-    return float4(saturate(c), 1);
+    c = max(c, 0);
+    return lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92, step(c, 0.04045));
+}
+float3 LinearToSrgb(float3 c)
+{
+    c = saturate(c);
+    return lerp(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, step(c, 0.0031308));
 }
 
-// Cursor quad (premultiplied BGRA, or a white invert mask).
+float3 Tap(float2 p) { return tex.SampleLevel(smp, p / texSize, 0).rgb; }
+
+// Keys cubic, a = -0.5 is Catmull-Rom; more negative is sharper.
+float2 K1(float2 x) { return ((a + 2) * x - (a + 3)) * x * x + 1; }
+float2 K2(float2 x) { return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a; }
+
+float4 PS(float4 pos : SV_Position) : SV_Target
+{
+    float2 m = (pos.xy - fitOff) / fitScale;           // monitor px
+    if (any(m < 0) || any(m > desk)) return float4(0, 0, 0, 1);
+    float2 sp = ToTex(origin + m * invZ);
+    float3 c;
+    if (pixels > 0.5)
+    {
+        int2 ip = int2(clamp(floor(sp), 0, texSize - 1));
+        c = tex.Load(int3(ip, 0)).rgb;
+    }
+    else
+    {
+        // 4x4 cubic from 9 bilinear taps (the middle pair of each axis merged).
+        float2 t1 = floor(sp - 0.5) + 0.5;
+        float2 f = sp - t1;
+        float2 w0 = K2(1 + f), w1 = K1(f), w2 = K1(1 - f), w3 = K2(2 - f);
+        float2 w12 = w1 + w2;
+        float2 t12 = t1 + w2 / w12;
+        float2 ta = t1 - 1, tb = t1 + 2;
+        c = Tap(float2(ta.x,  ta.y))  * w0.x  * w0.y  + Tap(float2(t12.x, ta.y))  * w12.x * w0.y  + Tap(float2(tb.x, ta.y))  * w3.x * w0.y +
+            Tap(float2(ta.x,  t12.y)) * w0.x  * w12.y + Tap(float2(t12.x, t12.y)) * w12.x * w12.y + Tap(float2(tb.x, t12.y)) * w3.x * w12.y +
+            Tap(float2(ta.x,  tb.y))  * w0.x  * w3.y  + Tap(float2(t12.x, tb.y))  * w12.x * w3.y  + Tap(float2(tb.x, tb.y))  * w3.x * w3.y;
+    }
+    c *= srcScale;
+    if (hdr > 0.5)
+    {
+        // scRGB: linear, 1.0 = 80 nits, values above 1 are real highlights.
+        c = max(c, 0);
+        if (color > 1.5) c = dot(c, float3(0.2126, 0.7152, 0.0722)).xxx;
+        else if (color > 0.5) c = max(white - c, 0);
+        return float4(c, 1);
+    }
+    c = encodeOut > 0.5 ? LinearToSrgb(c) : saturate(c);
+    if (color > 1.5) c = LinearToSrgb(dot(SrgbToLinear(c), float3(0.2126, 0.7152, 0.0722)).xxx);
+    else if (color > 0.5) c = 1 - c;
+    return float4(c, 1);
+}
+
+// Cursor quad: premultiplied sRGB BGRA, or a white invert mask.
 struct QO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 QO QVS(uint id : SV_VertexID)
 {
@@ -107,7 +149,12 @@ QO QVS(uint id : SV_VertexID)
     o.uv = uv;
     return o;
 }
-float4 QPS(QO i) : SV_Target { return tex.Sample(smp, i.uv); }
+float4 QPS(QO i) : SV_Target
+{
+    float4 c = tex.Sample(smp, i.uv);
+    if (qhdr > 0.5 && c.a > 0) c.rgb = SrgbToLinear(c.rgb / c.a) * qwhite * c.a;
+    return c;
+}
 )";
 
 bool Shaders::Compile()
@@ -122,35 +169,22 @@ bool Shaders::Compile()
     return one("VS", "vs_5_0", vs) && one("PS", "ps_5_0", ps) && one("QVS", "vs_5_0", qvs) && one("QPS", "ps_5_0", qps);
 }
 
-struct CB { float ox, oy, invZ, rot, dw, dh, tw, th; };
-struct QCB { float x, y, w, h, vw, vh, pad0, pad1; };
+struct CB
+{
+    float ox, oy, invZ, rot;
+    float dw, dh, tw, th;
+    float fitX, fitY, fitScale, a;
+    float pixels, encodeOut, color, hdr;
+    float white, srcScale, pad0, pad1;
+};
+struct QCB { float x, y, w, h, vw, vh, hdr, white; };
 
 // ---------------------------------------------------------------- device
 
 void ResetGpu(Gpu& g)
 {
     if (g.ctx) { g.ctx->ClearState(); g.ctx->Flush(); }
-    if (g.wait) CloseHandle(g.wait);
     g = Gpu{};
-}
-
-bool FindOutput(HMONITOR mon, ComPtr<IDXGIAdapter1>& adOut, ComPtr<IDXGIOutput1>& outOut, DXGI_OUTPUT_DESC& od)
-{
-    ComPtr<IDXGIFactory1> f;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return false;
-    for (UINT a = 0;; ++a)
-    {
-        ComPtr<IDXGIAdapter1> ad;
-        if (f->EnumAdapters1(a, &ad) == DXGI_ERROR_NOT_FOUND) break;
-        for (UINT o = 0;; ++o)
-        {
-            ComPtr<IDXGIOutput> out;
-            if (ad->EnumOutputs(o, &out) == DXGI_ERROR_NOT_FOUND) break;
-            out->GetDesc(&od);
-            if (od.Monitor == mon) { adOut = ad; out.As(&outOut); return outOut != nullptr; }
-        }
-    }
-    return false;
 }
 
 static D3D11_BUFFER_DESC CbDesc(UINT size)
@@ -173,6 +207,8 @@ bool InitGpu(Gpu& g, IDXGIAdapter1* ad, const Shaders& sh)
     HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                    fl, 2, D3D11_SDK_VERSION, &g.dev, nullptr, &g.ctx);
     if (FAILED(hr)) { Log("D3D11CreateDevice failed 0x%08x", (unsigned)hr); return false; }
+    ComPtr<ID3D11Multithread> mt;
+    if (SUCCEEDED(g.ctx.As(&mt))) mt->SetMultithreadProtected(TRUE); // WGC touches the device from its own threads
 
     g.dev->CreateVertexShader(sh.vs->GetBufferPointer(), sh.vs->GetBufferSize(), nullptr, &g.vs);
     g.dev->CreatePixelShader(sh.ps->GetBufferPointer(), sh.ps->GetBufferSize(), nullptr, &g.ps);
@@ -211,100 +247,86 @@ bool InitGpu(Gpu& g, IDXGIAdapter1* ad, const Shaders& sh)
     return true;
 }
 
-// ---------------------------------------------------------------- capture
+// ---------------------------------------------------------------- swapchains
 
-HRESULT StartDup(Gpu& g, Cap& c)
+void ResetSwap(Swap& s)
 {
-    c.dup.Reset();
-    c.haveFrame = false;
+    if (s.wait) CloseHandle(s.wait);
+    s = Swap{};
+}
+
+bool EnsureSwap(Gpu& g, Swap& s, HWND hwnd, UINT W, UINT H, bool hdr, bool composition)
+{
+    if (W == 0 || H == 0) return false;
+    if (s.sc && s.w == W && s.h == H && s.hdr == hdr) return true;
+    const DXGI_FORMAT fmt = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     HRESULT hr;
-    ComPtr<IDXGIOutput5> o5;
-    if (SUCCEEDED(c.out.As(&o5)))
+    s.rtv.Reset();
+    if (s.sc)
     {
-        DXGI_FORMAT fmts[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
-        hr = o5->DuplicateOutput1(g.dev.Get(), 0, 1, fmts, &c.dup);
+        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g.ctx->Flush();
+        hr = s.sc->ResizeBuffers(2, W, H, fmt, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        if (FAILED(hr)) { Log("ResizeBuffers failed 0x%08x", (unsigned)hr); return false; }
     }
-    else hr = c.out->DuplicateOutput(g.dev.Get(), &c.dup);
-    if (FAILED(hr)) { Log("DuplicateOutput failed 0x%08x", (unsigned)hr); return hr; }
-    DXGI_OUTDUPL_DESC dd;
-    c.dup->GetDesc(&dd);
-    switch (dd.Rotation)
+    else
     {
-    case DXGI_MODE_ROTATION_ROTATE90: c.rot = 1; break;
-    case DXGI_MODE_ROTATION_ROTATE180: c.rot = 2; break;
-    case DXGI_MODE_ROTATION_ROTATE270: c.rot = 3; break;
-    default: c.rot = 0; break;
-    }
-    Log("duplication: mode %ux%u rotation code %u", dd.ModeDesc.Width, dd.ModeDesc.Height, c.rot);
-    return S_OK;
-}
-
-HRESULT Pump(Gpu& g, Cap& c, UINT timeoutMs, bool* gotImage)
-{
-    if (gotImage) *gotImage = false;
-    if (!c.dup) return DXGI_ERROR_ACCESS_LOST;
-    DXGI_OUTDUPL_FRAME_INFO fi;
-    ComPtr<IDXGIResource> res;
-    HRESULT hr = c.dup->AcquireNextFrame(timeoutMs, &fi, &res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return S_FALSE;
-    if (FAILED(hr)) return hr;
-    // LastPresentTime == 0: only the pointer changed, no new desktop image.
-    if (fi.LastPresentTime.QuadPart != 0)
-    {
-        ComPtr<ID3D11Texture2D> t;
-        res.As(&t);
-        D3D11_TEXTURE2D_DESC td;
-        t->GetDesc(&td);
-        if (!c.tex || c.seeded || td.Width != c.tw || td.Height != c.th)
+        ComPtr<IDXGIDevice> dx;
+        g.dev.As(&dx);
+        ComPtr<IDXGIAdapter> ad;
+        dx->GetAdapter(&ad);
+        ComPtr<IDXGIFactory2> f;
+        ad->GetParent(IID_PPV_ARGS(&f));
+        DXGI_SWAP_CHAIN_DESC1 d{};
+        d.Width = W; d.Height = H;
+        d.Format = fmt;
+        d.SampleDesc.Count = 1;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        d.BufferCount = 2;
+        d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        ComPtr<IDXGISwapChain1> sc1;
+        if (composition)
         {
-            D3D11_TEXTURE2D_DESC nd{};
-            nd.Width = td.Width; nd.Height = td.Height; nd.MipLevels = 1; nd.ArraySize = 1;
-            nd.Format = td.Format; nd.SampleDesc.Count = 1;
-            nd.Usage = D3D11_USAGE_DEFAULT; nd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            c.tex.Reset();
-            c.srv.Reset();
-            g.dev->CreateTexture2D(&nd, nullptr, &c.tex);
-            g.dev->CreateShaderResourceView(c.tex.Get(), nullptr, &c.srv);
-            c.tw = td.Width; c.th = td.Height;
-            c.seeded = false;
-            Log("frame texture %ux%u fmt %d", td.Width, td.Height, (int)td.Format);
+            d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            hr = f->CreateSwapChainForComposition(g.dev.Get(), &d, nullptr, &sc1);
         }
-        g.ctx->CopyResource(c.tex.Get(), t.Get());
-        c.texRot = c.rot;
-        c.haveFrame = true;
-        if (gotImage) *gotImage = true;
+        else
+        {
+            d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            d.Scaling = DXGI_SCALING_NONE;
+            hr = f->CreateSwapChainForHwnd(g.dev.Get(), hwnd, &d, nullptr, nullptr, &sc1);
+            if (SUCCEEDED(hr)) f->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        }
+        if (FAILED(hr)) { Log("create swapchain failed 0x%08x", (unsigned)hr); return false; }
+        sc1.As(&s.sc);
+        s.sc->SetMaximumFrameLatency(1);
+        s.wait = s.sc->GetFrameLatencyWaitableObject();
+        s.composition = composition;
+        if (composition)
+        {
+            hr = DCompositionCreateDevice(dx.Get(), IID_PPV_ARGS(&s.dcomp));
+            if (FAILED(hr)) { Log("DCompositionCreateDevice failed 0x%08x", (unsigned)hr); return false; }
+            hr = s.dcomp->CreateTargetForHwnd(hwnd, TRUE, &s.target);
+            if (FAILED(hr)) { Log("CreateTargetForHwnd failed 0x%08x", (unsigned)hr); return false; }
+            s.dcomp->CreateVisual(&s.visual);
+            s.visual->SetContent(s.sc.Get());
+            s.target->SetRoot(s.visual.Get());
+            s.dcomp->Commit();
+        }
     }
-    c.dup->ReleaseFrame();
-    return S_OK;
+    hr = s.sc->SetColorSpace1(hdr ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (FAILED(hr)) Log("SetColorSpace1 failed 0x%08x", (unsigned)hr);
+    ComPtr<ID3D11Texture2D> bb;
+    s.sc->GetBuffer(0, IID_PPV_ARGS(&bb));
+    g.dev->CreateRenderTargetView(bb.Get(), nullptr, &s.rtv);
+    s.w = W;
+    s.h = H;
+    s.hdr = hdr;
+    return true;
 }
 
-bool CaptureGdi(const RECT& rc, std::vector<uint32_t>& px)
-{
-    int W = rc.right - rc.left, H = rc.bottom - rc.top;
-    HDC sdc = GetDC(nullptr);
-    HDC mdc = CreateCompatibleDC(sdc);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
-    bi.bmiHeader.biWidth = W;
-    bi.bmiHeader.biHeight = -H;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    bool ok = false;
-    if (bmp)
-    {
-        HGDIOBJ old = SelectObject(mdc, bmp);
-        ok = BitBlt(mdc, 0, 0, W, H, sdc, rc.left, rc.top, SRCCOPY | CAPTUREBLT) != 0;
-        GdiFlush();
-        if (ok) px.assign((const uint32_t*)bits, (const uint32_t*)bits + (size_t)W * H);
-        SelectObject(mdc, old);
-        DeleteObject(bmp);
-    }
-    DeleteDC(mdc);
-    ReleaseDC(nullptr, sdc);
-    return ok;
-}
+// ---------------------------------------------------------------- textures
 
 bool MakeTexture(Gpu& g, const uint32_t* bgra, int w, int h, ComPtr<ID3D11ShaderResourceView>& srv)
 {
@@ -319,55 +341,37 @@ bool MakeTexture(Gpu& g, const uint32_t* bgra, int w, int h, ComPtr<ID3D11Shader
     return SUCCEEDED(g.dev->CreateShaderResourceView(t.Get(), nullptr, &srv));
 }
 
-bool WaitFirstFrame(Gpu& g, Cap& c, double seconds)
-{
-    // Pointer-only frames return at once, so count wall time, not tries.
-    double end = Now() + seconds;
-    while (!c.haveFrame && Now() < end)
-        if (FAILED(Pump(g, c, 10, nullptr))) break;
-    if (c.haveFrame) return true;
-
-    // A static desktop sends no image until something changes: seed with GDI.
-    std::vector<uint32_t> px;
-    if (!CaptureGdi(c.rc, px)) { Log("gdi seed failed"); return false; }
-    int W = c.rc.right - c.rc.left, H = c.rc.bottom - c.rc.top;
-    D3D11_TEXTURE2D_DESC d{};
-    d.Width = W; d.Height = H; d.MipLevels = 1; d.ArraySize = 1;
-    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
-    d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA sd{ px.data(), (UINT)W * 4, 0 };
-    c.tex.Reset();
-    c.srv.Reset();
-    if (FAILED(g.dev->CreateTexture2D(&d, &sd, &c.tex))) return false;
-    g.dev->CreateShaderResourceView(c.tex.Get(), nullptr, &c.srv);
-    c.tw = W; c.th = H;
-    c.texRot = 0; // GDI images are in desktop orientation
-    c.seeded = true;
-    c.haveFrame = true;
-    Log("no duplication image yet; seeded from GDI");
-    return true;
-}
-
 // ---------------------------------------------------------------- drawing
 
-void DrawDesktop(Gpu& g, Cap& c, ID3D11RenderTargetView* rtv, UINT W, UINT H, double ox, double oy, double z, UINT rot)
+void DrawDesktop(Gpu& g, const Capture& c, const Target& t, const View& v, const ImageParams& ip, UINT rot)
 {
+    const bool sampleLinear = t.hdr || ip.linear;
+    ID3D11ShaderResourceView* srv = sampleLinear && c.srvLinear ? c.srvLinear.Get() : c.srv.Get();
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(g.ctx->Map(g.cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
     {
-        CB cb{ (float)ox, (float)oy, (float)(1.0 / z), (float)rot, (float)W, (float)H, (float)c.tw, (float)c.th };
+        CB cb{};
+        cb.ox = (float)v.ox; cb.oy = (float)v.oy; cb.invZ = (float)(1.0 / v.z); cb.rot = (float)rot;
+        cb.dw = (float)c.W(); cb.dh = (float)c.H(); cb.tw = (float)c.tw; cb.th = (float)c.th;
+        cb.fitX = (float)t.fit.offX; cb.fitY = (float)t.fit.offY; cb.fitScale = (float)t.fit.scale; cb.a = (float)ip.a;
+        cb.pixels = ip.pixels ? 1.f : 0.f;
+        cb.encodeOut = (!t.hdr && ip.linear) ? 1.f : 0.f;
+        cb.color = (float)ip.color;
+        cb.hdr = t.hdr ? 1.f : 0.f;
+        cb.white = t.white;
+        // An SDR image (a GDI seed) shown in an HDR session sits at SDR white.
+        cb.srcScale = (t.hdr && !c.hdr) ? t.white : 1.f;
         memcpy(m.pData, &cb, sizeof cb);
         g.ctx->Unmap(g.cb.Get(), 0);
     }
-    D3D11_VIEWPORT vp{ 0, 0, (float)W, (float)H, 0, 1 };
-    g.ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    D3D11_VIEWPORT vp{ 0, 0, (float)t.w, (float)t.h, 0, 1 };
+    g.ctx->OMSetRenderTargets(1, &t.rtv, nullptr);
     g.ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     g.ctx->RSSetViewports(1, &vp);
     g.ctx->IASetInputLayout(nullptr);
     g.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.ctx->VSSetShader(g.vs.Get(), nullptr, 0);
     g.ctx->PSSetShader(g.ps.Get(), nullptr, 0);
-    ID3D11ShaderResourceView* srv = c.srv.Get();
     g.ctx->PSSetShaderResources(0, 1, &srv);
     ID3D11SamplerState* s = g.smp.Get();
     g.ctx->PSSetSamplers(0, 1, &s);
@@ -376,18 +380,23 @@ void DrawDesktop(Gpu& g, Cap& c, ID3D11RenderTargetView* rtv, UINT W, UINT H, do
     g.ctx->Draw(3, 0);
 }
 
-void DrawCursor(Gpu& g, ID3D11RenderTargetView* rtv, UINT W, UINT H, const Quad& q,
-                ID3D11ShaderResourceView* color, ID3D11ShaderResourceView* invert)
+static void SetQuad(Gpu& g, const Target& t, const Quad& q, bool hdrColor)
 {
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(g.ctx->Map(g.qcb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
     {
-        QCB cb{ q.x, q.y, q.w, q.h, (float)W, (float)H, 0, 0 };
+        const Fit& f = t.fit;
+        QCB cb{ (float)(f.offX + q.x * f.scale), (float)(f.offY + q.y * f.scale), (float)(q.w * f.scale), (float)(q.h * f.scale),
+                (float)t.w, (float)t.h, hdrColor ? 1.f : 0.f, t.white };
         memcpy(m.pData, &cb, sizeof cb);
         g.ctx->Unmap(g.qcb.Get(), 0);
     }
-    D3D11_VIEWPORT vp{ 0, 0, (float)W, (float)H, 0, 1 };
-    g.ctx->OMSetRenderTargets(1, &rtv, nullptr);
+}
+
+void DrawCursor(Gpu& g, const Target& t, const Quad& q, ID3D11ShaderResourceView* color, ID3D11ShaderResourceView* invert)
+{
+    D3D11_VIEWPORT vp{ 0, 0, (float)t.w, (float)t.h, 0, 1 };
+    g.ctx->OMSetRenderTargets(1, &t.rtv, nullptr);
     g.ctx->RSSetViewports(1, &vp);
     g.ctx->IASetInputLayout(nullptr);
     g.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -395,73 +404,24 @@ void DrawCursor(Gpu& g, ID3D11RenderTargetView* rtv, UINT W, UINT H, const Quad&
     g.ctx->PSSetShader(g.qps.Get(), nullptr, 0);
     ID3D11Buffer* b = g.qcb.Get();
     g.ctx->VSSetConstantBuffers(1, 1, &b);
+    g.ctx->PSSetConstantBuffers(1, 1, &b);
     ID3D11SamplerState* s = g.smp.Get();
     g.ctx->PSSetSamplers(0, 1, &s);
     if (color)
     {
+        SetQuad(g, t, q, t.hdr);
         g.ctx->OMSetBlendState(g.premul.Get(), nullptr, 0xffffffff);
         g.ctx->PSSetShaderResources(0, 1, &color);
         g.ctx->Draw(4, 0);
     }
     if (invert)
     {
+        SetQuad(g, t, q, false);
         g.ctx->OMSetBlendState(g.invert.Get(), nullptr, 0xffffffff);
         g.ctx->PSSetShaderResources(0, 1, &invert);
         g.ctx->Draw(4, 0);
     }
     g.ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-}
-
-bool EnsureSwap(Gpu& g, HWND hwnd, UINT W, UINT H)
-{
-    if (g.sc && g.scW == W && g.scH == H) return true;
-    HRESULT hr;
-    g.rtv.Reset();
-    if (g.sc)
-    {
-        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        g.ctx->Flush();
-        hr = g.sc->ResizeBuffers(2, W, H, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
-        if (FAILED(hr)) { Log("ResizeBuffers failed 0x%08x", (unsigned)hr); return false; }
-    }
-    else
-    {
-        ComPtr<IDXGIDevice> dx;
-        g.dev.As(&dx);
-        ComPtr<IDXGIAdapter> ad;
-        dx->GetAdapter(&ad);
-        ComPtr<IDXGIFactory2> f;
-        ad->GetParent(IID_PPV_ARGS(&f));
-        DXGI_SWAP_CHAIN_DESC1 d{};
-        d.Width = W; d.Height = H;
-        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        d.SampleDesc.Count = 1;
-        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        d.BufferCount = 2;
-        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        ComPtr<IDXGISwapChain1> sc1;
-        hr = f->CreateSwapChainForComposition(g.dev.Get(), &d, nullptr, &sc1);
-        if (FAILED(hr)) { Log("CreateSwapChainForComposition failed 0x%08x", (unsigned)hr); return false; }
-        sc1.As(&g.sc);
-        g.sc->SetMaximumFrameLatency(1);
-        g.wait = g.sc->GetFrameLatencyWaitableObject();
-        hr = DCompositionCreateDevice(dx.Get(), IID_PPV_ARGS(&g.dcomp));
-        if (FAILED(hr)) { Log("DCompositionCreateDevice failed 0x%08x", (unsigned)hr); return false; }
-        hr = g.dcomp->CreateTargetForHwnd(hwnd, TRUE, &g.target);
-        if (FAILED(hr)) { Log("CreateTargetForHwnd failed 0x%08x", (unsigned)hr); return false; }
-        g.dcomp->CreateVisual(&g.visual);
-        g.visual->SetContent(g.sc.Get());
-        g.target->SetRoot(g.visual.Get());
-        g.dcomp->Commit();
-    }
-    ComPtr<ID3D11Texture2D> bb;
-    g.sc->GetBuffer(0, IID_PPV_ARGS(&bb));
-    g.dev->CreateRenderTargetView(bb.Get(), nullptr, &g.rtv);
-    g.scW = W;
-    g.scH = H;
-    return true;
 }
 
 } // namespace deskloupe

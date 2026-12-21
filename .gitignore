@@ -14,3 +14,4 @@ out/
 *.bmp
 *.png
 selftest-out/
+build-dev/

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(deskloupe VERSION 0.1.0 LANGUAGES CXX)
+project(deskloupe VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "DeskLoupe is Windows-only (DXGI Desktop Duplication, DirectComposition).")
@@ -26,12 +26,13 @@ add_library(deskloupe ${_kind}
   src/engine.cpp
   src/gpu.cpp
   src/cursor.cpp
+  src/capture.cpp
   src/selftest.cpp)
 add_library(deskloupe::deskloupe ALIAS deskloupe)
 target_include_directories(deskloupe PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_link_libraries(deskloupe PRIVATE d3d11 dxgi dcomp d3dcompiler magnification user32 gdi32)
+target_link_libraries(deskloupe PRIVATE d3d11 dxgi dcomp d3dcompiler magnification user32 gdi32 ole32 windowsapp)
 # deskloupe.h is plain C; motion.hpp needs C++17 (std::clamp).
 target_compile_features(deskloupe PUBLIC cxx_std_17)
 if(DESKLOUPE_SHARED)
@@ -39,9 +40,9 @@ if(DESKLOUPE_SHARED)
 endif()
 
 if(DESKLOUPE_BUILD_APP)
-  add_executable(deskloupe_app WIN32 app/main.cpp app/deskloupe.rc)
+  add_executable(deskloupe_app WIN32 app/main.cpp app/focus.cpp app/deskloupe.rc)
   set_target_properties(deskloupe_app PROPERTIES OUTPUT_NAME DeskLoupe)
-  target_link_libraries(deskloupe_app PRIVATE deskloupe shell32 user32)
+  target_link_libraries(deskloupe_app PRIVATE deskloupe shell32 user32 advapi32 ole32 oleaut32)
 endif()
 
 if(DESKLOUPE_BUILD_TESTS)
