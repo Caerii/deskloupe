@@ -100,6 +100,18 @@ static void ZoomNeverDipsBelowOne()
     CHECK(z.Idle());
 }
 
+static void SessionStartsAtExactlyOneX()
+{
+    // The engine steps with dt = 0 on the frame that starts a session, so the
+    // overlay first appears identical to the desktop and then eases in.
+    ZoomAnimator z(20);
+    z.ZoomBy(1.25);
+    z.Step(0, 0.22);
+    CHECK(z.Zoom() == 1.0);
+    z.Step(1 / 360.0, 0.22);
+    CHECK(z.Zoom() > 1.0 && z.Zoom() < 1.001); // a small first step, not a jump
+}
+
 static void ProportionalKeepsPointerPixelFixed()
 {
     const double W = 2560;
@@ -215,6 +227,7 @@ int main()
     SpringZeroResponseSnaps();
     ZoomIsLogarithmicAndClamped();
     ZoomNeverDipsBelowOne();
+    SessionStartsAtExactlyOneX();
     ProportionalKeepsPointerPixelFixed();
     ViewNeverLeavesTheMonitor();
     EdgeModeKeepsPointerInsideMargins();

@@ -173,7 +173,7 @@ void dl_engine::Run()
     double ox = 0, oy = 0, zPrev = 1;
     POINT lastLocal{};
     bool active = false, shown = false, presentedLast = false, loggedCursor = false;
-    int lost = 0;
+    int lost = 0, sessionFrames = 0;
     double last = Now(), lastPresent = 0;
     FrameStats stats;
     struct { bool draw = false; Quad q{}; const void* tex = nullptr; } prevCursor;
@@ -225,9 +225,6 @@ void dl_engine::Run()
         last = now;
         if (!active && anim.Target() <= 1.0) { anim.Snap(1.0); continue; }
 
-        anim.Step(dt, c.zoom_response);
-        double z = anim.Zoom();
-
         CURSORINFO ci{ sizeof ci };
         GetCursorInfo(&ci);
         POINT p = ci.ptScreenPos;
@@ -259,7 +256,7 @@ void dl_engine::Run()
                 if (ok)
                 {
                     SetWindowPos(hwnd, HWND_TOPMOST, cap.rc.left, cap.rc.top, W, H, SWP_NOACTIVATE);
-                    ok = WaitFirstFrame(g, cap, 0.25);
+                    ok = WaitFirstFrame(g, cap, 0.06);
                 }
                 Log("session on monitor %ld,%ld %ux%u: %s", cap.rc.left, cap.rc.top, W, H, ok ? "ok" : "FAILED");
             }
@@ -283,7 +280,15 @@ void dl_engine::Run()
             if (c.magnify_cursor && magOk && ci.hCursor)
                 for (double s = 1.5; s <= std::min(c.max_zoom, c.cursor_max_scale) * 1.5; s *= 1.5)
                     cursors.Get(g, ci.hCursor, s);
+            // Setup time is not animation time: the first frame shows the
+            // desktop at exactly 1x, and the zoom eases in from there.
+            last = Now();
+            dt = 0;
+            sessionFrames = 0;
         }
+
+        anim.Step(dt, c.zoom_response);
+        double z = anim.Zoom();
 
         if (anim.Idle()) { endSession("zoom back at 1x"); continue; }
 
@@ -374,6 +379,8 @@ void dl_engine::Run()
 
         if (presentedLast && lastPresent > 0)
             stats.Add((t4 - lastPresent) * 1000.0, z, (t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000, (t4 - t3) * 1000);
+        if (sessionFrames < 8) Log("session frame %d: zoom %.4f, dt %.2f ms", sessionFrames, z, dt * 1000);
+        ++sessionFrames;
         lastPresent = t4;
         presentedLast = true;
     }

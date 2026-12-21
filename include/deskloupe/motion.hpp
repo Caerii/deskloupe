@@ -1,5 +1,6 @@
 // Pure motion and mapping maths for DeskLoupe. No Win32, no GPU: everything
 // here is unit-tested (tests/motion_test.cpp) and mirrored by the shader.
+// Requires C++17.
 #pragma once
 
 #include <algorithm>

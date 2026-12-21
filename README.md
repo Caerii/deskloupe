@@ -33,8 +33,10 @@ DeskLoupe does the work on the GPU instead:
 | Rotation | portrait and rotated panels handled in the shader (the duplication surface is in the panel's native orientation) |
 | Idle | stops presenting when nothing changes and sleeps on the duplication until the desktop or the pointer moves |
 
-Measured on an RTX 3080 driving a 360 Hz panel: median frame 2.77 ms (the
-vsync interval), 95th percentile 3.0–3.7 ms.
+The single-file prototype this grew out of, with the same capture, shader and
+present path, measured on an RTX 3080 driving a 360 Hz panel: median frame
+2.77 ms (the vsync interval), 95th percentile 3.0–3.7 ms. Run with `--log` to
+measure your own setup.
 
 ## Use
 
@@ -65,14 +67,15 @@ DeskLoupe.exe [options]
   --demo                     zoom the pointer's monitor to 2x for 2.5 s, then exit
 ```
 
-**Pan modes.** *Proportional* (the default) keeps the desktop pixel under the
+**Pan modes.** *Proportional* (the default, and the well-tested one) keeps the desktop pixel under the
 pointer exactly under the pointer, which is what lets the real system cursor
 stay in place and still click the right thing. *Edge* moves the view only when
 the pointer nears an edge. *Center* keeps the pointer in the middle. The last
 two move content away from the real cursor's position, so they need the
 magnified cursor, which DeskLoupe draws where your clicks will land.
 
-**Magnified cursor** is off by default. It hides the system cursor through the
+**Magnified cursor** (experimental, not yet tried on many machines) is off
+by default. It hides the system cursor through the
 Magnification API (`MagShowSystemCursor`) while a zoom is on screen and draws
 the cursor itself, magnified. It reloads the cursor from its resource at the
 size it needs (`CopyImage` with `LR_COPYFROMRESOURCE`) instead of stretching
@@ -212,7 +215,9 @@ On a three-monitor desktop (a 1440×2560 portrait panel physically rotated
 - **Anchor:** the anchor pixel is unchanged at 4×.
 - **Cursor:** the cursor images load at 64 and 128 px in 1–3 ms each.
 
-Live use on the 360 Hz panel holds the vsync interval (median 2.77 ms).
+The motion maths is covered by the unit tests. The live render loop, the
+magnified cursor and the edge and center pan modes still need wider use;
+please report problems with a `--log` file attached.
 
 ## License
 

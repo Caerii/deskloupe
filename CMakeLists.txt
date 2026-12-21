@@ -32,6 +32,8 @@ target_include_directories(deskloupe PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(deskloupe PRIVATE d3d11 dxgi dcomp d3dcompiler magnification user32 gdi32)
+# deskloupe.h is plain C; motion.hpp needs C++17 (std::clamp).
+target_compile_features(deskloupe PUBLIC cxx_std_17)
 if(DESKLOUPE_SHARED)
   target_compile_definitions(deskloupe PUBLIC DESKLOUPE_SHARED PRIVATE DESKLOUPE_BUILDING)
 endif()
