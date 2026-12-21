@@ -1,0 +1,16 @@
+# build output
+build/
+out/
+*.obj
+*.exe
+*.lib
+*.dll
+*.exp
+*.pdb
+*.ilk
+
+# runtime output: logs and self-test captures are pictures of your desktop
+*.log
+*.bmp
+*.png
+selftest-out/

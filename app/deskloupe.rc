@@ -1,0 +1,26 @@
+#include <winres.h>
+
+APPICON ICON "deskloupe.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "DeskLoupe - smooth per-monitor screen zoom"
+            VALUE "FileVersion", "0.1.0"
+            VALUE "ProductName", "DeskLoupe"
+            VALUE "ProductVersion", "0.1.0"
+            VALUE "OriginalFilename", "DeskLoupe.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

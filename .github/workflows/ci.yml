@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        shared: [OFF, ON]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DDESKLOUPE_SHARED=${{ matrix.shared }}
+      - name: Build
+        run: cmake --build build --config Release
+      # Desktop Duplication needs an interactive session, which hosted runners
+      # do not have, so CI runs the pure motion/mapping tests only. Run
+      # `DeskLoupe.exe --selftest <dir>` on a real desktop for the GPU checks.
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Upload app
+        if: matrix.shared == 'OFF'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeskLoupe
+          path: build/Release/DeskLoupe.exe
